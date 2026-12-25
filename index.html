@@ -65,7 +65,19 @@
   }
   .submit:hover { background: var(--accent-dark); }
   :focus-visible { outline: 3px solid #d08a5f; outline-offset: 2px; }
-  #result { margin: 16px 0 0; min-height: 1.5em; }
+  .submit:disabled { opacity: 0.6; cursor: default; }
+  #result { margin-top: 16px; min-height: 1.5em; }
+  #result p { margin: 0 0 12px; }
+  #result .table-wrap { margin-bottom: 16px; }
+  .questions {
+    margin-bottom: 16px;
+    padding: 14px 16px;
+    border: 2px solid #d9a441;
+    border-radius: 8px;
+    background: #fff4d6;
+  }
+  .questions h3 { margin: 0 0 6px; font-size: 1rem; }
+  .questions ul { margin: 0; padding-left: 20px; }
 
   .hint { margin: 0 0 12px; color: var(--muted); }
   #samples { margin: 0; padding: 0; list-style: none; }
@@ -100,7 +112,7 @@
       <label for="message">Order message</label>
       <textarea id="message" name="message" dir="auto"></textarea>
       <button class="submit" type="submit">Submit</button>
-      <p id="result" role="status"></p>
+      <div id="result" role="status"></div>
     </form>
   </section>
 
@@ -130,11 +142,14 @@
 </main>
 
 <script>
+  const WEBHOOK_URL = "https://coffeesystem2.onrender.com/";
+
   const catalogBody = document.getElementById("catalog");
   const samplesList = document.getElementById("samples");
   const form = document.getElementById("order-form");
   const customerInput = document.getElementById("customer");
   const messageInput = document.getElementById("message");
+  const submitButton = form.querySelector(".submit");
   const result = document.getElementById("result");
 
   // Text is always set with textContent, so file contents are never run as HTML.
@@ -182,7 +197,7 @@
       button.addEventListener("click", () => {
         customerInput.value = sample.customer;
         messageInput.value = sample.message;
-        result.textContent = "";
+        if (!submitButton.disabled) result.replaceChildren();
         messageInput.focus();
       });
 
@@ -192,18 +207,129 @@
     }));
   }
 
+  // Current local time as YYYY-MM-DDTHH:MM.
+  function localTimestamp() {
+    const now = new Date();
+    const pad = (number) => String(number).padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}` +
+      `T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  }
+
+  function labelled(label, text) {
+    const line = element("p");
+    line.append(element("strong", `${label}: `), text);
+    return line;
+  }
+
+  function itemsTable(items, catalog) {
+    const head = element("tr");
+    for (const [title, className] of [["Product"], ["Bag size"], ["SKU"], ["Quantity", "number"]]) {
+      const cell = element("th", title, className);
+      cell.scope = "col";
+      head.append(cell);
+    }
+    const thead = element("thead");
+    thead.append(head);
+
+    const tbody = element("tbody");
+    for (const item of items) {
+      const product = catalog.find((entry) => entry.sku === item.sku);
+      const row = element("tr");
+      row.append(
+        product ? element("td", product.name) : element("td", "Not found in catalog", "error"),
+        element("td", product ? product.bag : "–"),
+        element("td", item.sku),
+        element("td", item.quantity, "number")
+      );
+      tbody.append(row);
+    }
+
+    const table = element("table");
+    table.append(thead, tbody);
+    const wrap = element("div", undefined, "table-wrap");
+    wrap.append(table);
+    return wrap;
+  }
+
+  function showOrder(order, catalog) {
+    // The expected outputs use the text "null" when there is no date yet.
+    const hasDate = order.delivery_date && order.delivery_date !== "null";
+    const parts = [
+      labelled("Delivery date", hasDate ? order.delivery_date : "Not set yet"),
+      order.items.length ? itemsTable(order.items, catalog) : element("p", "No items in this order yet."),
+    ];
+
+    if (order.questions?.length) {
+      const box = element("div", undefined, "questions");
+      const list = element("ul");
+      list.append(...order.questions.map((question) => element("li", question)));
+      box.append(element("h3", "Questions for the customer"), list);
+      parts.push(box);
+    }
+    if (order.notes) parts.push(labelled("Notes", order.notes));
+
+    result.replaceChildren(...parts);
+  }
+
+  function showFailure(text, payload) {
+    const retry = element("button", "Try again", "submit");
+    retry.type = "button";
+    retry.addEventListener("click", () => sendOrder(payload));
+    result.replaceChildren(element("p", text, "error"), retry);
+  }
+
+  async function sendOrder(payload) {
+    submitButton.disabled = true;
+    result.replaceChildren(element("p", "Processing order..."));
+    try {
+      let response;
+      try {
+        response = await fetch(WEBHOOK_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      } catch (error) {
+        console.error(error);
+        showFailure("The request failed. No status code: the server could not be reached.", payload);
+        return;
+      }
+      if (!response.ok) {
+        showFailure(`The request failed. Status code: ${response.status}`, payload);
+        return;
+      }
+
+      const order = await response.json().catch(() => null);
+      if (!Array.isArray(order?.items)) {
+        showFailure(`The server replied, but not with an order. Status code: ${response.status}`, payload);
+        return;
+      }
+      showOrder(order, await catalogLoaded);
+    } finally {
+      submitButton.disabled = false;
+    }
+  }
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    result.textContent = "Order processing is connected in Session 2.";
+    sendOrder({
+      customer: customerInput.value.trim(),
+      message: messageInput.value.trim(),
+      received_at: localTimestamp(),
+    });
   });
 
-  loadJson("catalog.json").then(showCatalog).catch((error) => {
+  const catalogLoaded = loadJson("catalog.json").then((items) => {
+    showCatalog(items);
+    return items;
+  }).catch((error) => {
     console.error(error);
     const cell = element("td", "Could not load catalog.json. Open this page through the local web server.", "error");
     cell.colSpan = 5;
     const row = element("tr");
     row.append(cell);
     catalogBody.replaceChildren(row);
+    return [];
   });
 
   loadJson("sample-orders.json").then(showSamples).catch((error) => {
